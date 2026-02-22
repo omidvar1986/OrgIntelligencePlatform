@@ -1,0 +1,6 @@
+Django>=5.0
+djangorestframework>=3.14
+neo4j>=5.14
+python-dotenv>=1.0
+gunicorn>=21.2
+django-cors-headers>=4.3.1
