@@ -1,5 +1,6 @@
 from rest_framework.views import APIView
 from rest_framework.response import Response
+from .constants import normalize_role, get_role_color, LEGEND_ITEMS
 from rest_framework import status
 from .services.neo4j import Neo4jService
 from .services.intelligence import SmartMentionEngine
@@ -37,11 +38,12 @@ class GraphDataView(APIView):
         from .services.admin_service import AdminService
         AdminService.ensure_organization_structure()
         
-        # Fetch all nodes except Role nodes.
-        # Includes Organization, Directory, Team, Person
+        # Only return the org-structure graph nodes.
+        # Important: the shared Neo4j instance may contain unrelated labels (e.g. :Node),
+        # so we whitelist the labels we want instead of matching all nodes.
         nodes_query = """
         MATCH (n)
-        WHERE NOT n:Role
+        WHERE (n:Organization OR n:Directory OR n:Team OR n:Person)
         OPTIONAL MATCH (n:Person)-[:HAS_ROLE {active: true}]->(r:Role)
         RETURN id(n) as id, labels(n)[0] as group, n.name as label, 
                n.email as email, coalesce(n.role, r.name) as role, n.telegram as telegram, n.tag as tag
@@ -51,30 +53,48 @@ class GraphDataView(APIView):
         # Fetch relationships: HAS_DIRECTORY, HAS_TEAM, HAS_MEMBER, and others
         rels_query = """
         MATCH (a)-[r]->(b) 
-        WHERE (r.active = true OR type(r) IN ['HAS_DIRECTORY', 'HAS_TEAM', 'HAS_MEMBER', 'COLLABORATES_WITH', 'OWNS_DOMAIN', 'REPORTS_TO', 'ASSIGNED_TO'])
+        WHERE (a:Organization OR a:Directory OR a:Team OR a:Person)
+        AND (b:Organization OR b:Directory OR b:Team OR b:Person)
+        AND (r.active = true OR type(r) IN ['HAS_DIRECTORY', 'HAS_TEAM', 'HAS_MEMBER', 'COLLABORATES_WITH', 'REPORTS_TO', 'ASSIGNED_TO', 'DEPENDS_ON'])
         AND type(r) <> 'HAS_ROLE'
         AND NOT a:Role AND NOT b:Role
+        AND NOT a:Feature AND NOT b:Feature
         RETURN id(r) as id, id(a) as source, id(b) as target, type(r) as type, properties(r) as properties
         """
         rels_result = Neo4jService.execute_query(rels_query)
         
-        return Response({
-            "nodes": [{
+        # Process nodes and assign colors from constants
+        processed_nodes = []
+        for n in nodes_result:
+            node = {
                 "id": n['id'], 
                 "group": n['group'], 
                 "label": n['label'], 
                 "email": n.get('email'),
-                "role": n.get('role'),
-                "telegram": n.get('telegram'),
                 "tag": n.get('tag')
-            } for n in nodes_result],
+            }
+            
+            # Only process roles for Person nodes
+            if n['group'] == 'Person' and n.get('role'):
+                normalized_role = normalize_role(n.get('role'))
+                node['role'] = normalized_role.name
+                node['color'] = get_role_color(normalized_role)
+            else:
+                node['role'] = None
+                node['color'] = '#9E9E9E'  # Gray for non-person nodes
+            
+            processed_nodes.append(node)
+        
+        return Response({
+            "nodes": processed_nodes,
             "links": [{
                 "id": r.get('id'),
                 "source": r['source'], 
                 "target": r['target'], 
                 "type": r['type'],
                 "properties": _json_safe(r.get('properties') or {})
-            } for r in rels_result]
+            } for r in rels_result],
+            "legend": LEGEND_ITEMS
         })
 
 class SmartMentionView(APIView):
@@ -150,7 +170,7 @@ class NodeDetailsView(APIView):
             if group in ['Person', 'Team', 'Directory']:
                 others_query = """
                 MATCH (o) 
-                WHERE id(o) <> $pk AND (o:Team OR o:Directory OR o:Organization OR o:Domain OR o:Person)
+                WHERE id(o) <> $pk AND (o:Team OR o:Directory OR o:Organization OR o:Feature OR o:Person)
                 RETURN id(o) as id, labels(o)[0] as group, o.name as label
                 LIMIT 50
                 """
@@ -245,7 +265,7 @@ class TeamDetailView(APIView):
         MATCH (t:Team {name: $name})
         OPTIONAL MATCH (dir:Directory)-[:HAS_TEAM]->(t)
         OPTIONAL MATCH (d:Department)-[:HAS_TEAM]->(t)
-        RETURN t.name as name, t.type as type, coalesce(dir.name, d.name) as department
+        RETURN t.name as name, t.type as type, coalesce(dir.name, d.name) as department, t.section as section
         """
         info = Neo4jService.execute_query(t_query, {'name': name})
         
@@ -254,18 +274,19 @@ class TeamDetailView(APIView):
 
         # Members (Active)
         m_query = """
-        MATCH (t:Team {name: $name})<-[:ASSIGNED_TO {active: true}]-(p:Person)-[:HAS_ROLE {active: true}]->(r:Role)
-        RETURN p.name as name, p.email as email, r.name as role
+        MATCH (t:Team {name: $name})-[:ASSIGNED_TO|HAS_MEMBER]-(p:Person)
+        WITH DISTINCT p
+        OPTIONAL MATCH (p)-[:HAS_ROLE {active: true}]->(roleNode:Role)
+        RETURN p.name as name, p.email as email, coalesce(roleNode.name, 'Member') as role
         """
         members = Neo4jService.execute_query(m_query, {'name': name})
         
-        # Domains
-        d_query = """
-        MATCH (t:Team {name: $name})-[:OWNS_DOMAIN]->(d:Domain)
-        RETURN d.name as name, d.critical_level as critical_level
+        f_query = """
+        MATCH (t:Team {name: $name})-[:OWNS_FEATURE]->(f:Feature)
+        RETURN f.name as name, f.slug as slug, f.description as description
         """
-        domains = Neo4jService.execute_query(d_query, {'name': name})
-
+        features = Neo4jService.execute_query(f_query, {'name': name})
+        
         # Dependencies (Collaborates With)
         dep_query = """
         MATCH (t:Team {name: $name})-[:COLLABORATES_WITH]->(other:Team)
@@ -279,7 +300,7 @@ class TeamDetailView(APIView):
         return Response({
             "info": info[0],
             "members": members,
-            "domains": domains,
+            "domains": features,
             "dependencies": dependencies
         })
 
@@ -320,10 +341,13 @@ class AdminNodesView(APIView):
                 return Response({"teams": AdminService.list_teams_with_directory()})
             if node_type.lower() == 'person':
                 return Response({"people": AdminService.list_people_with_team()})
+            if node_type.lower() == 'feature':
+                return Response({"features": AdminService.list_features()})
             return Response({
                 "directories": AdminService.list_directories(),
                 "teams": AdminService.list_teams_with_directory(),
-                "people": AdminService.list_people_with_team()
+                "people": AdminService.list_people_with_team(),
+                "features": AdminService.list_features()
             })
         except Exception as e:
             return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -350,9 +374,10 @@ class AdminNodeCreateView(APIView):
             if node_type == 'Team':
                 name = data.get('name')
                 directory = data.get('directory')
+                description = data.get('description')
                 if not name or not directory:
                     return Response({"error": "name and directory are required"}, status=status.HTTP_400_BAD_REQUEST)
-                new_id = AdminService.create_team_structured(name, directory)
+                new_id = AdminService.create_team_structured(name, directory, description)
                 return Response({"status": "created", "id": new_id}, status=status.HTTP_201_CREATED)
 
             if node_type == 'Person':
@@ -371,7 +396,21 @@ class AdminNodeCreateView(APIView):
                 new_id = AdminService.create_person_structured(name, role, telegram, team_ids, directory_name=directory, tag=tag)
                 return Response({"status": "created", "id": new_id}, status=status.HTTP_201_CREATED)
 
-            return Response({"error": "Invalid type. Expected 'Directory', 'Team', or 'Person'."}, status=status.HTTP_400_BAD_REQUEST)
+            if node_type == 'Feature':
+                name = data.get('name')
+                slug = data.get('slug')
+                description = data.get('description') or ''
+                owner_team_id = data.get('owner_team_id')
+                sub_feature_names = data.get('sub_feature_names') or []
+                is_active = data.get('is_active', True)
+                
+                if not name or not owner_team_id:
+                    return Response({"error": "name and owner_team_id are required"}, status=status.HTTP_400_BAD_REQUEST)
+                    
+                new_id = AdminService.create_feature_structured(name, slug, description, owner_team_id, sub_feature_names, is_active)
+                return Response({"status": "created", "id": new_id}, status=status.HTTP_201_CREATED)
+
+            return Response({"error": "Invalid type. Expected 'Directory', 'Team', 'Person', or 'Feature'."}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
             return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
@@ -413,7 +452,56 @@ class FocusedSearchView(APIView):
         if not query:
             return Response({"error": "Query parameter 'q' is required"}, status=status.HTTP_400_BAD_REQUEST)
         
-        if scope == 'directory':
+        if scope == 'feature':
+            # Feature-focused: matching feature + owning team + members + directory
+            nodes_query = """
+            MATCH (f:Feature)
+            WHERE toLower(f.name) CONTAINS toLower($query)
+            RETURN DISTINCT id(f) as id, labels(f)[0] as group, f.name as label, null as email, null as role, null as tag
+            UNION
+            MATCH (f:Feature)
+            WHERE toLower(f.name) CONTAINS toLower($query)
+            MATCH (t:Team)-[:OWNS_FEATURE]->(f)
+            RETURN DISTINCT id(t) as id, labels(t)[0] as group, t.name as label, null as email, null as role, null as tag
+            UNION
+            MATCH (f:Feature)
+            WHERE toLower(f.name) CONTAINS toLower($query)
+            MATCH (t:Team)-[:OWNS_FEATURE]->(f)
+            OPTIONAL MATCH (dir:Directory)-[:HAS_TEAM]->(t)
+            WITH DISTINCT dir
+            WHERE dir IS NOT NULL
+            RETURN DISTINCT id(dir) as id, labels(dir)[0] as group, dir.name as label, null as email, null as role, null as tag
+            UNION
+            MATCH (f:Feature)
+            WHERE toLower(f.name) CONTAINS toLower($query)
+            MATCH (t:Team)-[:OWNS_FEATURE]->(f)
+            OPTIONAL MATCH (t)-[:HAS_MEMBER]->(p:Person)
+            OPTIONAL MATCH (t)<-[:ASSIGNED_TO {active: true}]-(p2:Person)
+            WITH DISTINCT coalesce(p, p2) as person
+            WHERE person IS NOT NULL
+            OPTIONAL MATCH (person)-[:HAS_ROLE {active: true}]->(r:Role)
+            RETURN DISTINCT id(person) as id, labels(person)[0] as group, person.name as label, person.email as email, coalesce(person.role, r.name) as role, person.tag as tag
+            """
+            rels_query = """
+            MATCH (t:Team)-[r:OWNS_FEATURE]->(f:Feature)
+            WHERE toLower(f.name) CONTAINS toLower($query)
+            RETURN id(r) as id, id(t) as source, id(f) as target, 'OWNS_FEATURE' as type, properties(r) as properties
+            UNION
+            MATCH (dir:Directory)-[r1:HAS_TEAM]->(t:Team)-[:OWNS_FEATURE]->(f:Feature)
+            WHERE toLower(f.name) CONTAINS toLower($query)
+            RETURN id(r1) as id, id(dir) as source, id(t) as target, 'HAS_TEAM' as type, properties(r1) as properties
+            UNION
+            MATCH (t:Team)-[:OWNS_FEATURE]->(f:Feature)
+            WHERE toLower(f.name) CONTAINS toLower($query)
+            MATCH (t)-[r2:HAS_MEMBER]->(p:Person)
+            RETURN id(r2) as id, id(t) as source, id(p) as target, type(r2) as type, properties(r2) as properties
+            UNION
+            MATCH (t:Team)-[:OWNS_FEATURE]->(f:Feature)
+            WHERE toLower(f.name) CONTAINS toLower($query)
+            MATCH (t)<-[r3:ASSIGNED_TO {active: true}]-(p:Person)
+            RETURN id(r3) as id, id(p) as source, id(t) as target, type(r3) as type, properties(r3) as properties
+            """
+        elif scope == 'directory':
             # Directory-focused: matching directory(ies) + their teams + members of those teams only
             nodes_query = """
             MATCH (dir:Directory)
@@ -562,15 +650,16 @@ class FocusedSearchView(APIView):
             # Full network (same as GraphDataView)
             nodes_query = """
             MATCH (n)
-            WHERE NOT n:Role
+            WHERE NOT n:Role AND NOT n:Feature
             OPTIONAL MATCH (n:Person)-[:HAS_ROLE {active: true}]->(r:Role)
             RETURN id(n) as id, labels(n)[0] as group, n.name as label, n.email as email, coalesce(n.role, r.name) as role, n.tag as tag
             """
             rels_query = """
             MATCH (a)-[r]->(b)
-            WHERE (r.active = true OR type(r) IN ['HAS_DIRECTORY', 'HAS_TEAM', 'HAS_MEMBER', 'COLLABORATES_WITH', 'OWNS_DOMAIN', 'REPORTS_TO', 'ASSIGNED_TO'])
+            WHERE (r.active = true OR type(r) IN ['HAS_DIRECTORY', 'HAS_TEAM', 'HAS_MEMBER', 'COLLABORATES_WITH', 'REPORTS_TO', 'ASSIGNED_TO', 'DEPENDS_ON'])
             AND type(r) <> 'HAS_ROLE'
             AND NOT a:Role AND NOT b:Role
+            AND NOT a:Feature AND NOT b:Feature
             RETURN id(r) as id, id(a) as source, id(b) as target, type(r) as type, properties(r) as properties
             """
         
@@ -578,15 +667,30 @@ class FocusedSearchView(APIView):
             nodes_result = Neo4jService.execute_query(nodes_query, {'query': query})
             rels_result = Neo4jService.execute_query(rels_query, {'query': query})
             
-            return Response({
-                "nodes": [{
+            # Process nodes and assign colors from constants
+            processed_nodes = []
+            for n in nodes_result:
+                node = {
                     "id": n['id'], 
                     "group": n['group'], 
                     "label": n['label'], 
                     "email": n.get('email'),
-                    "role": n.get('role'),
                     "tag": n.get('tag')
-                } for n in nodes_result],
+                }
+                
+                # Only process roles for Person nodes
+                if n['group'] == 'Person' and n.get('role'):
+                    normalized_role = normalize_role(n.get('role'))
+                    node['role'] = normalized_role.name
+                    node['color'] = get_role_color(normalized_role)
+                else:
+                    node['role'] = None
+                    node['color'] = '#9E9E9E'  # Gray for non-person nodes
+                
+                processed_nodes.append(node)
+            
+            return Response({
+                "nodes": processed_nodes,
                 "links": [{
                     "id": r.get('id'),
                     "source": r['source'],
@@ -609,7 +713,7 @@ class SearchSuggestionsView(APIView):
         """
         query = request.query_params.get('q', '').strip()
         if not query or len(query) < 2:
-            return Response({"people": [], "teams": []})
+            return Response({"people": [], "teams": [], "directories": [], "features": []})
         
         tokens = [t.lower() for t in query.split() if t]
         
@@ -636,7 +740,7 @@ class SearchSuggestionsView(APIView):
         WHERE {t_where}
         OPTIONAL MATCH (dir:Directory)-[:HAS_TEAM]->(t)
         OPTIONAL MATCH (d:Department)-[:HAS_TEAM]->(t)
-        RETURN t.name as name, t.type as type, coalesce(dir.name, d.name) as directory
+        RETURN t.name as name, t.type as type, coalesce(dir.name, d.name) as directory, t.section as section
         LIMIT 5
         """
         
@@ -651,19 +755,32 @@ class SearchSuggestionsView(APIView):
         LIMIT 5
         """
         
+        # Feature Match
+        f_where_clauses = ["toLower(f.name) CONTAINS '{}'".format(t) for t in tokens]
+        f_where = " AND ".join(f_where_clauses)
+        
+        f_query = f"""
+        MATCH (f:Feature)
+        WHERE {f_where}
+        RETURN f.name as name, 'Feature' as type
+        LIMIT 5
+        """
+        
         try:
             people = Neo4jService.execute_query(p_query)
             teams = Neo4jService.execute_query(t_query)
             directories = Neo4jService.execute_query(d_query)
+            features = Neo4jService.execute_query(f_query)
             
             return Response({
                 "people": people,
                 "teams": teams,
-                "directories": directories
+                "directories": directories,
+                "features": features
             })
         except Exception as e:
             print(f"Search error: {e}")
-            return Response({"people": [], "teams": []})
+            return Response({"people": [], "teams": [], "directories": [], "features": []})
 
 class NodeManagementView(APIView):
     def put(self, request, pk):
@@ -871,7 +988,8 @@ class SeedDirectoryDataView(APIView):
         DANGER (explicit): Wipes DB then seeds Directory-based structure.
 
         Accepts a list of rows (recommended fields):
-          [{ "name": "...", "team": "...", "role": "...", "directory": "Exchange|Blockchain|Nobifi", "telegram": "@...", "department": "optional legacy" }, ...]
+          [{ "name": "...", "team": "...", "role": "...", "directory": "Exchange|Blockchain|Nobifi", "telegram": "@...", "department": "optional legacy" },
+           { "type": "Feature", "name": "...", "slug": "...", "owner_team": "...", "aliases": ["..."] }]
 
         Mapping logic:
           - If `directory` is provided, it wins.
@@ -948,6 +1066,9 @@ class SeedDirectoryDataView(APIView):
                 if not name or not team or not role:
                     continue
 
+                if r.get('type') == 'Feature':
+                    continue
+                    
                 team_lower = team.lower()
                 directory = team_dir_cache.get(team_lower, 'Exchange')
 
@@ -965,10 +1086,113 @@ class SeedDirectoryDataView(APIView):
                 )
                 created_people += 1
 
+            # 4) Seed Features
+            created_features = 0
+            for r in rows:
+                if r.get('type') == 'Feature':
+                    name = (r.get('name') or '').strip()
+                    slug = (r.get('slug') or '').strip()
+                    owner_team = (r.get('owner_team') or '').strip()
+                    aliases = r.get('aliases') or []
+                    description = r.get('description') or ''
+                    
+                    if not name or not slug or not owner_team:
+                        continue
+                        
+                    owner_team_lower = owner_team.lower()
+                    directory = team_dir_cache.get(owner_team_lower, 'Exchange')
+                    key = (directory, owner_team_lower)
+                    
+                    if key not in team_id_cache:
+                        team_id_cache[key] = AdminService.create_team_structured(owner_team, directory)
+                        
+                    AdminService.create_feature_structured(
+                        name=name, 
+                        slug=slug, 
+                        description=description, 
+                        owner_team_id=int(team_id_cache[key]),
+                        parent_feature_id=None,
+                        aliases=aliases,
+                        is_active=True
+                    )
+                    created_features += 1
+
             return Response({
                 "status": "success",
                 "teams": len(team_id_cache),
-                "people": created_people
+                "people": created_people,
+                "features": created_features
             })
         except Exception as e:
             return Response({"error": str(e)}, status=500)
+
+class SmartResolveView(APIView):
+    def get(self, request):
+        from .smart_resolver import SmartResolver
+        text = request.query_params.get('text', '').strip()
+        if not text:
+            return Response({"error": "text is required"}, status=status.HTTP_400_BAD_REQUEST)
+        result = SmartResolver.resolve(text)
+        if result:
+            return Response(result)
+        return Response({"message": "No feature found"}, status=status.HTTP_404_NOT_FOUND)
+
+    def post(self, request):
+        from .smart_resolver import SmartResolver
+        text = (request.data.get('text') or '').strip()
+        if not text:
+             return Response({"error": "text is required"}, status=status.HTTP_400_BAD_REQUEST)
+        result = SmartResolver.resolve(text)
+        if result:
+            return Response(result)
+        return Response({"message": "No feature found"}, status=status.HTTP_404_NOT_FOUND)
+
+class FeatureListView(APIView):
+    """Returns a flat list of all active features for the /mention dropdown."""
+    def get(self, request):
+        from .services.neo4j import Neo4jService
+        query = """
+        MATCH (f:Feature)
+        WHERE f.is_active = true OR f.is_active IS NULL
+        OPTIONAL MATCH (t:Team)-[:OWNS_FEATURE]->(f)
+        OPTIONAL MATCH (parent:Feature)-[:HAS_SUBFEATURE]->(f)
+        RETURN id(f) as id, f.name as name, f.description as description,
+               f.aliases as aliases, t.name as owner_team, parent.name as parent_feature
+        ORDER BY toLower(f.name)
+        """
+        results = Neo4jService.execute_query(query)
+        return Response({"features": results or []})
+
+class FeatureOwnerView(APIView):
+
+    def get(self, request, slug):
+        query = """
+        MATCH (t:Team)-[:OWNS_FEATURE]->(f:Feature {slug: $slug})
+        RETURN t.name as team_name, t.id as team_id
+        """
+        from .services.neo4j import Neo4jService
+        results = Neo4jService.execute_query(query, {'slug': slug})
+        if not results:
+            return Response({"error": "Feature owner not found"}, status=status.HTTP_404_NOT_FOUND)
+        return Response(results[0])
+
+class TeamFeaturesView(APIView):
+    def get(self, request, team):
+        from .services.neo4j import Neo4jService
+        query = """
+        MATCH (t:Team)-[:OWNS_FEATURE]->(f:Feature)
+        WHERE toLower(t.name) = toLower($team)
+        RETURN f.name as name, f.slug as slug, f.aliases as aliases, f.description as description
+        """
+        results = Neo4jService.execute_query(query, {'team': team})
+        return Response(results)
+
+
+class LegendView(APIView):
+    """Returns the legend data for role colors."""
+    def get(self, request):
+        return Response({
+            "legend": LEGEND_ITEMS,
+            "description": "Role-based color mapping for team members"
+        })
+
